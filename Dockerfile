@@ -38,7 +38,8 @@ RUN cd ~ \
 
 FROM debian:trixie-slim
 RUN apt update \
-    && apt install -y libcap2-bin \
+    && apt install -y libcap2-bin python3 \
+    && rm -rf /var/lib/apt/lists/* \
     && useradd -ms /bin/bash hercules
 USER hercules
 WORKDIR /home/hercules
@@ -50,4 +51,14 @@ RUN setcap 'cap_sys_nice=eip' /home/hercules/herctest/herc4x/bin/hercules \
     && setcap 'cap_sys_nice=eip' /home/hercules/herctest/herc4x/bin/herclin \
     && setcap 'cap_net_admin+ep' /home/hercules/herctest/herc4x/bin/hercifc \
     && chown hercules:hercules /home/hercules/herctest/herc4x/bin/hercules
+COPY console /opt/hercules-console
+COPY entrypoint.sh /usr/local/bin/hercules-entrypoint
+COPY hercules.cnf /etc/hercules/hercules.cnf
+RUN chmod 755 /usr/local/bin/hercules-entrypoint /opt/hercules-console/server.py \
+    && chown -R hercules:hercules /opt/hercules-console /etc/hercules
+ENV CONSOLE_PORT=8080
+ENV TN3270_PORT=3270
+ENV TN3270_DEVICE=001F
+EXPOSE 3270 8080
 USER hercules
+ENTRYPOINT ["/usr/local/bin/hercules-entrypoint"]

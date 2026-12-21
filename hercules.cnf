@@ -51,6 +51,8 @@
 
 # DEVTMAX      0                # Device threads, 8 on Windows, else unlimited
   CNSLPORT  3270                # TCP port number to which consoles connect
+                                # The web console holds a persistent TN3270
+                                # session to device 001F on this port.
 # SHRDPORT  3990                # TCP port number for sharing DASD images
                                 # on this instance of Hercules (inactive)
 
@@ -69,7 +71,7 @@
   000C    3505    /usr/local/share/hercules/zzsacard.bin 
   000D    3525    punch00d.txt ascii
   000E    1403    print00e.txt crlf
-  001F    3270
+  001F    3270                  # post-IPL console; web UI keeps this session open
 #         The following statements are examples. Some of them require
 #         user tailoring before being used.
 # 0580    3420    ickdsf.ipl

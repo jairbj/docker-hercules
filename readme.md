@@ -41,6 +41,56 @@ It builds the current `develop` branch and pushes `ghcr.io/<owner>/docker-hercul
 
 Both workflows publish with the workflow `GITHUB_TOKEN` (`packages: write`). No Docker Hub credentials are used.
 
+## Web consoles
+
+The image serves a two-tab web console on port **8080**:
+
+1. **Hercules console** — live operator console of the Hercules process (`herclin`), which stays the container's main workload.
+2. **3270 console** — TN3270 session to device **001F** on **CNSLPORT 3270**. That device is the local 3270 already defined in `hercules.cnf`. After IPL it is the guest console.
+
+The 3270 session is held open by the server. Closing or reloading the browser does not disconnect device 001F, so the guest console stays usable. Reopening the page reattaches to the same session.
+
+Hercules is started by the image entrypoint. Helper commands still pass through unchanged, for example `docker run --rm IMAGE hercules --version`.
+
+```sh
+docker run --rm -it --cap-add=sys_nice \
+  -p 8080:8080 -p 3270:3270 \
+  -v "$PWD/hercules.cnf":/home/hercules/hercules.cnf:ro \
+  ghcr.io/jairbj/docker-hercules:local
+```
+
+Open [http://localhost:8080](http://localhost:8080). Mount DASD and other files so they do not hide `/home/hercules/herctest`. Prefer mounting the config file, or mount a work directory at another path and pass `herclin -f /path/to/hercules.cnf`.
+
+Environment overrides: `CONSOLE_PORT` (default 8080), `TN3270_PORT` (default 3270), `TN3270_DEVICE` (default 001F), `HERCULES_CNF`.
+
+### HTTP API
+
+Agents can read both screens and send commands. Responses are JSON. The API has no authentication; publish port 8080 only on a trusted network.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/api/status` | Hercules process and 3270 session status |
+| `GET` | `/api/hercules/output` | Current Hercules console text. `generation` changes when the console view updates |
+| `POST` | `/api/hercules/command` | Send a Hercules command. Body: `{"command":"help"}` |
+| `GET` | `/api/3270/screen` | Current 3270 screen text, cursor, and connection state |
+| `POST` | `/api/3270/command` | Type on the 3270 and press Enter. Body: `{"command":"D A,L"}`. Also accepts `{"aid":"PF3"}` or `{"aid":"Clear"}` |
+
+Examples:
+
+```sh
+curl -s http://localhost:8080/api/hercules/output
+curl -s -X POST http://localhost:8080/api/hercules/command \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"help"}'
+
+curl -s http://localhost:8080/api/3270/screen
+curl -s -X POST http://localhost:8080/api/3270/command \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"D T"}'
+```
+
+`GET /api/tn3270/screen` and `POST /api/tn3270/command` are aliases of the 3270 endpoints.
+
 ## Building locally
 
 ```sh
