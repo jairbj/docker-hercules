@@ -3,6 +3,8 @@ FROM debian:trixie AS builder
 # Both empty = default branch HEAD.
 ARG HERCULES_BRANCH=""
 ARG HERCULES_REF=""
+# BuildKit sets TARGETARCH (amd64, arm64, ...). Fall back to uname for classic builders.
+ARG TARGETARCH
 RUN apt update \
     && apt install -y apt-utils \
     git net-tools wget curl sudo \
@@ -16,6 +18,19 @@ USER hercules
 WORKDIR /home/hercules
 RUN cd ~ \
     && git clone https://github.com/wrljet/hercules-helper.git \
+    && arch="${TARGETARCH:-}" \
+    && if [ -z "$arch" ]; then \
+         case "$(uname -m)" in \
+           x86_64) arch=amd64 ;; \
+           *) arch="$(uname -m)" ;; \
+         esac; \
+       fi \
+    && if [ "$arch" = "amd64" ]; then \
+         # Pin Skylake-W / W-2150B: AVX-512 F/CD/BW/DQ/VL, no VBMI or later ISA bits.
+         # hercules-helper otherwise passes --enable-optimization=... -march=native.
+         printf '\n# docker-hercules: linux/amd64 CPU target for Skylake-W hosts\nopt_configure_optimization="-g -g3 -ggdb3 -O3 -march=skylake-avx512"\n' \
+           >> ~/hercules-helper/sdl-hyperion.conf; \
+       fi \
     && mkdir herctest && cd herctest && \
     ~/hercules-helper/hercules-buildall.sh --auto --flavor=sdl-hyperion \
        ${HERCULES_BRANCH:+--git-branch=$HERCULES_BRANCH} \
