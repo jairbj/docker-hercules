@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hercules consoles</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Hercules consoles</h1>
+      <p class="sub">Operator console and post-IPL 3270 console</p>
+    </div>
+    <div id="status" class="status">Connecting…</div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="hercules" role="tab" aria-selected="true">Hercules console</button>
+    <button class="tab" data-tab="tn3270" role="tab" aria-selected="false">3270 console (001F)</button>
+  </nav>
+
+  <section id="panel-hercules" class="panel active">
+    <div class="toolbar">
+      <span>Live Hercules operator console. Commands go to the Hercules process.</span>
+    </div>
+    <pre id="herc-output" class="herc-output" tabindex="0"></pre>
+    <form id="herc-form" class="cmd-form">
+      <label for="herc-input">Command</label>
+      <input id="herc-input" autocomplete="off" spellcheck="false" placeholder="Hercules command, e.g. help or ipl 0120">
+      <button type="submit">Send</button>
+    </form>
+  </section>
+
+  <section id="panel-tn3270" class="panel">
+    <div class="toolbar">
+      <span id="tn-meta">3270 session is held open on the server.</span>
+      <div class="pf-keys" id="pf-keys"></div>
+    </div>
+    <div id="screen" class="screen" tabindex="0" aria-label="3270 screen"></div>
+    <form id="tn-form" class="cmd-form">
+      <label for="tn-input">z/OS command</label>
+      <input id="tn-input" autocomplete="off" spellcheck="false" placeholder="Type a z/OS console command and press Enter">
+      <button type="submit">Enter</button>
+      <button type="button" id="tn-clear">Clear</button>
+    </form>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>
