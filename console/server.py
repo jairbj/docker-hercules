@@ -14,17 +14,59 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tn3270 import Tn3270Session
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b].*?\x07|\x1b.")
-MAX_OUTPUT = 512_000
-TS_RE = re.compile(r"^\d{2}:\d{2}:\d{2}\s+")
+MAX_LINES = 2000
+MSGID_RE = re.compile(r"HHC\d{5}[IWEASD]")
+HEXDUMP_RE = re.compile(r"^[0-9A-Fa-f]{6,}(?:\s|$)")
+LOG_SWITCH_RE = re.compile(r"log switched to (\S+)", re.IGNORECASE)
+TIMESTAMP_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}[ T])?\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+")
+REPEAT_SUFFIX_RE = re.compile(r"\s+\(repeated \d+ times\)$")
+
+
+def message_body(line: str) -> str:
+    """Message text without the log timestamp or an in-place repeat count."""
+    return REPEAT_SUFFIX_RE.sub("", TIMESTAMP_RE.sub("", line.strip(), count=1))
+
+
+class LineGate:
+    """Show a message id immediately, then collapse a per-second flood."""
+
+    def __init__(self, per_sec: int = 2):
+        self.per_sec = per_sec
+        self.state: dict[str, list] = {}
+
+    def feed(self, line: str, now: float) -> tuple[str | None, str | None]:
+        key = self._key(line)
+        slot = self.state.get(key)
+        if slot is None or now - slot[0] >= 1.0:
+            note = f"{key} repeated {slot[2]} times" if slot and slot[2] else None
+            self.state[key] = [now, 1, 0]
+            return line, note
+        slot[1] += 1
+        if slot[1] <= self.per_sec:
+            return line, None
+        slot[2] += 1
+        return None, None
+
+    @staticmethod
+    def _key(line: str) -> str:
+        match = MSGID_RE.search(line)
+        if match:
+            return match.group(0)
+        stripped = line.strip()
+        if HEXDUMP_RE.match(stripped):
+            return "hexdump"
+        return "line:" + stripped[:48]
 
 
 def find_config() -> str | None:
@@ -72,10 +114,13 @@ class HerculesConsole:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._raw = ""
-        self._logged_keys: set[str] = set()
-        self._frame_key: str | None = None
-        self._stable_lines: dict[str, str] = {}
+        self._log_thread: threading.Thread | None = None
+        self._log_path: str | None = None
+        self._lines: deque[str] = deque(maxlen=MAX_LINES)
+        self._dirty = False
+        self._stdout_buf = ""
+        self._gate = LineGate()
+        self._repeat_stamp = 0.0
 
     def start(self) -> None:
         launch = list(self.argv)
@@ -123,112 +168,167 @@ class HerculesConsole:
         proc.stdin.write((line + "\n").encode("utf-8", errors="replace"))
         proc.stdin.flush()
 
-    def snapshot(self, since: int | None = None) -> dict:
+    def snapshot(self, since: int | None = None, generation: int | None = None) -> dict:
         with self._lock:
-            text = self.output
-            offset = self.offset
-            generation = self.generation
-        # Panel frames replace the whole console view, so a since cursor into an
-        # older frame is not meaningful. Return the current frame instead.
-        if since is None or since < 0 or since != offset:
-            chunk = text
-        else:
-            chunk = ""
-        return {
-            "running": self.running,
-            "pid": self.pid,
-            "exit_code": self.exit_code,
-            "argv": self.argv,
-            "offset": offset,
-            "generation": generation,
-            "text": chunk if since is not None else text,
-            "output": text,
-        }
+            if self._dirty:
+                self.output = "\n".join(self._lines)
+                if self.output:
+                    self.output += "\n"
+                self._dirty = False
+            unchanged = generation is not None and generation == self.generation
+            if unchanged or (since is not None and since == self.offset):
+                text = ""
+            else:
+                text = self.output
+            return {
+                "running": self.running,
+                "pid": self.pid,
+                "exit_code": self.exit_code,
+                "argv": self.argv,
+                "offset": self.offset,
+                "generation": self.generation,
+                "unchanged": unchanged,
+                "log_path": self._log_path,
+                "text": text,
+                "output": text,
+            }
 
-    def _append(self, chunk: str) -> None:
+    def follow_log(self, path: str) -> None:
+        with self._lock:
+            self._arm_log_locked(path)
+
+    def _arm_log_locked(self, path: str) -> None:
+        if not path or path == self._log_path:
+            return
+        self._log_path = path
+        self._push_locked(f"--- following {path} ---")
+        if self._log_thread is None:
+            self._log_thread = threading.Thread(target=self._tail_loop, name="hercules-log", daemon=True)
+            self._log_thread.start()
+
+    def _push_locked(self, line: str, echo: bool = True) -> None:
+        self._lines.append(line)
+        self._dirty = True
+        self.offset += 1
+        self.generation += 1
+        if echo:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def _note_locked(self, note: str) -> None:
+        key, _, _rest = note.partition(" repeated ")
+        prefix = key + " repeated "
+        for index in range(len(self._lines) - 1, -1, -1):
+            if self._lines[index].startswith(prefix):
+                if self._lines[index] != note:
+                    self._lines[index] = note
+                    self._dirty = True
+                    self.generation += 1
+                return
+        self._push_locked(note, echo=False)
+
+    def _absorb_duplicate_locked(self, line: str) -> bool:
+        """Keep one row when Hercules writes the same message again.
+
+        The log on a running system replays the startup banner continuously.
+        Appending each copy makes the operator console look like it is looping.
+        """
+        body = message_body(line)
+        if not body:
+            return False
+        for index in range(len(self._lines) - 1, -1, -1):
+            current = self._lines[index]
+            if message_body(current) != body:
+                continue
+            match = re.search(r"\(repeated (\d+) times\)$", current)
+            count = int(match.group(1)) + 1 if match else 2
+            updated = f"{REPEAT_SUFFIX_RE.sub('', current)}  (repeated {count} times)"
+            if updated == current:
+                return True
+            self._lines[index] = updated
+            self._dirty = True
+            now = time.monotonic()
+            if now - self._repeat_stamp >= 1.0:
+                self.generation += 1
+                self._repeat_stamp = now
+            return True
+        return False
+
+    def _append_line(self, line: str, source: str) -> None:
+        line = line.strip("\r\n")
+        if not line:
+            return
+        # The log is written by many threads and is full of torn hex dumps.
+        # Operator messages always carry an HHC id.
+        if source == "log" and "HHC" not in line and not line.startswith("---"):
+            return
+        with self._lock:
+            if source == "stdout" and self._log_path:
+                return
+            if self._absorb_duplicate_locked(line):
+                return
+            show, note = self._gate.feed(line, time.monotonic())
+            if note:
+                self._note_locked(note)
+            if show:
+                self._push_locked(show)
+            if source == "stdout":
+                match = LOG_SWITCH_RE.search(line)
+                if match:
+                    self._arm_log_locked(match.group(1))
+
+    def _ingest_stdout(self, chunk: str) -> None:
         clean = ANSI_RE.sub("", chunk).replace("\r\n", "\n").replace("\r", "\n")
         if not clean:
             return
-        with self._lock:
-            self._raw += clean
-            frame = self._stabilize(self._latest_frame(self._raw))
-            if self._should_publish(frame):
-                self.output = frame[-MAX_OUTPUT:]
-                self.offset += 1
-                self.generation += 1
-                self._emit_new_lines(frame)
-            if len(self._raw) > MAX_OUTPUT * 2:
-                self._raw = self._latest_frame(self._raw)
+        buf = self._stdout_buf + clean
+        parts = buf.split("\n")
+        self._stdout_buf = parts.pop()
+        for line in parts:
+            self._append_line(line, "stdout")
 
-    def _should_publish(self, frame: str) -> bool:
-        if frame == self.output:
-            return False
-        if not self.output:
-            return True
-        prev_lines = [self._line_key(line) for line in self.output.splitlines() if self._line_key(line)]
-        new_lines = [self._line_key(line) for line in frame.splitlines() if self._line_key(line)]
-        if not prev_lines or not new_lines:
-            return True
-        # A panel redraw starts over at the first line. Keep showing the last
-        # complete view until the redraw has caught up to the previous tail.
-        if new_lines[0] == prev_lines[0] and prev_lines[-1] not in new_lines and len(new_lines) < len(prev_lines):
-            return False
-        return True
+    def _tail_loop(self) -> None:
+        path = None
+        while not self._stop.is_set():
+            with self._lock:
+                path = self._log_path
+            if not path:
+                time.sleep(0.2)
+                continue
+            try:
+                self._tail_file(path)
+            except OSError as exc:
+                sys.stderr.write(f"hercules log {path}: {exc}\n")
+                time.sleep(1.0)
 
-    def _line_key(self, line: str) -> str:
-        return TS_RE.sub("", line).strip()
-
-    def _latest_frame(self, raw: str) -> str:
-        lines = raw.splitlines()
-        if self._frame_key is None:
-            for line in lines:
-                key = self._line_key(line)
-                if key:
-                    self._frame_key = key
-                    break
-        if not self._frame_key:
-            return raw
-        start = 0
-        found = False
-        for i, line in enumerate(lines):
-            if self._line_key(line) == self._frame_key:
-                start = i
-                found = True
-        if not found:
-            return raw
-        frame = "\n".join(lines[start:])
-        if raw.endswith("\n"):
-            frame += "\n"
-        return frame
-
-    def _stabilize(self, frame: str) -> str:
-        # Keep the first timestamp seen for each console line so panel redraws
-        # do not rewrite the whole clock every refresh.
-        out = []
-        seen: dict[str, int] = {}
-        for line in frame.splitlines():
-            key = self._line_key(line)
-            n = seen.get(key, 0)
-            seen[key] = n + 1
-            stamp_key = f"{n}:{key}"
-            if stamp_key not in self._stable_lines:
-                self._stable_lines[stamp_key] = line
-            out.append(self._stable_lines[stamp_key])
-        text = "\n".join(out)
-        if frame.endswith("\n"):
-            text += "\n"
-        return text
-
-    def _emit_new_lines(self, frame: str) -> None:
-        fresh = []
-        for line in frame.splitlines():
-            key = TS_RE.sub("", line)
-            if key and key not in self._logged_keys:
-                self._logged_keys.add(key)
-                fresh.append(line)
-        if fresh:
-            sys.stdout.write("\n".join(fresh) + "\n")
-            sys.stdout.flush()
+    def _tail_file(self, path: str) -> None:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 262_144))
+            if size > 262_144:
+                handle.readline()
+            pending = ""
+            while not self._stop.is_set():
+                with self._lock:
+                    if self._log_path != path:
+                        return
+                chunk = handle.readline()
+                if not chunk:
+                    try:
+                        current = os.path.getsize(path)
+                    except OSError:
+                        return
+                    if current < handle.tell():
+                        return
+                    time.sleep(0.15)
+                    continue
+                if not chunk.endswith("\n"):
+                    pending += chunk
+                    time.sleep(0.05)
+                    continue
+                self._append_line(pending + chunk, "log")
+                pending = ""
 
     def _read_loop(self) -> None:
         proc = self._proc
@@ -240,7 +340,7 @@ class HerculesConsole:
                 data = os.read(fd, 4096)
                 if not data:
                     break
-                self._append(data.decode("utf-8", errors="replace"))
+                self._ingest_stdout(data.decode("utf-8", errors="replace"))
             if proc.poll() is not None:
                 while True:
                     ready, _, _ = select.select([fd], [], [], 0)
@@ -249,7 +349,7 @@ class HerculesConsole:
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    self._append(data.decode("utf-8", errors="replace"))
+                    self._ingest_stdout(data.decode("utf-8", errors="replace"))
                 break
         self.exit_code = proc.poll()
         self.running = False
@@ -263,6 +363,25 @@ class ConsoleState:
 
 
 STATE: ConsoleState | None = None
+COMMAND_PROXY = ""
+
+
+def proxy_request(path: str, payload: dict | None = None) -> dict:
+    """Talk to the already-running console that still owns herclin."""
+    url = COMMAND_PROXY.rstrip("/") + path
+    data = None
+    headers = {}
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        method = "POST"
+    request = Request(url, data=data, headers=headers, method=method)
+    with urlopen(request, timeout=8) as response:
+        body = json.loads(response.read().decode("utf-8"))
+    if not isinstance(body, dict):
+        raise RuntimeError("console proxy returned a non-object")
+    return body
 
 
 def json_bytes(payload: dict, status: int = 200) -> tuple[int, bytes, str]:
@@ -324,15 +443,29 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 herc = STATE.hercules.snapshot()
                 tn = STATE.tn3270.status()
+                running = herc["running"]
+                pid = herc["pid"]
+                exit_code = herc["exit_code"]
+                argv = herc["argv"]
+                if COMMAND_PROXY:
+                    try:
+                        remote = proxy_request("/api/status").get("hercules") or {}
+                        running = bool(remote.get("running"))
+                        pid = remote.get("pid", pid)
+                        exit_code = remote.get("exit_code", exit_code)
+                        argv = remote.get("argv") or argv
+                    except Exception:
+                        pass
                 status, body, ctype = json_bytes({
                     "ok": True,
                     "uptime_seconds": round(time.time() - STATE.started_at, 1),
                     "hercules": {
-                        "running": herc["running"],
-                        "pid": herc["pid"],
-                        "exit_code": herc["exit_code"],
-                        "argv": herc["argv"],
+                        "running": running,
+                        "pid": pid,
+                        "exit_code": exit_code,
+                        "argv": argv,
                         "offset": herc["offset"],
+                        "log_path": herc.get("log_path"),
                     },
                     "tn3270": {
                         "connected": tn["connected"],
@@ -349,12 +482,19 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/hercules/output":
                 since = qs.get("since", [None])[0]
-                snap = STATE.hercules.snapshot(int(since) if since is not None else None)
+                generation = qs.get("generation", [None])[0]
+                snap = STATE.hercules.snapshot(
+                    int(since) if since is not None else None,
+                    int(generation) if generation is not None else None,
+                )
                 status, body, ctype = json_bytes(snap)
                 return self._send(status, body, ctype)
 
             if path in ("/api/3270/screen", "/api/tn3270/screen"):
-                status, body, ctype = json_bytes(STATE.tn3270.status())
+                generation = qs.get("generation", [None])[0]
+                status, body, ctype = json_bytes(
+                    STATE.tn3270.status(int(generation) if generation is not None else None)
+                )
                 return self._send(status, body, ctype)
         except Exception as exc:
             status, body, ctype = json_bytes({"ok": False, "error": str(exc)}, 500)
@@ -377,7 +517,12 @@ class Handler(BaseHTTPRequestHandler):
                 command = str(payload.get("command") or payload.get("text") or "")
                 if not command.strip():
                     raise ValueError("command is required")
-                STATE.hercules.send_command(command)
+                if COMMAND_PROXY:
+                    remote = proxy_request("/api/hercules/command", {"command": command})
+                    if remote.get("ok") is False:
+                        raise RuntimeError(remote.get("error") or "proxy rejected the command")
+                else:
+                    STATE.hercules.send_command(command)
                 status, body, ctype = json_bytes({"ok": True, "command": command})
                 return self._send(status, body, ctype)
 
@@ -452,13 +597,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--tn3270-port", type=int, default=int(os.environ.get("TN3270_PORT", "3270")))
     parser.add_argument("--tn3270-device", default=os.environ.get("TN3270_DEVICE", "001F"))
     parser.add_argument("--no-hercules", action="store_true", help="Do not spawn Hercules; attach to an existing instance")
+    parser.add_argument("--hercules-log", default=os.environ.get("HERCULES_LOG", ""), help="Tail this Hercules log instead of, or in addition to, stdout")
+    parser.add_argument("--command-proxy", default=os.environ.get("HERCULES_COMMAND_PROXY", ""), help="Forward Hercules commands to an already running console")
     parser.add_argument("hercules_argv", nargs=argparse.REMAINDER)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    global STATE
+    global STATE, COMMAND_PROXY
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    COMMAND_PROXY = args.command_proxy.strip()
     herc_argv = list(args.hercules_argv)
     if herc_argv and herc_argv[0] == "--":
         herc_argv = herc_argv[1:]
@@ -473,6 +621,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     STATE = ConsoleState(hercules, tn3270)
 
+    if args.hercules_log:
+        hercules.follow_log(args.hercules_log)
     if not args.no_hercules:
         hercules.start()
         wait_for_port(args.tn3270_host, args.tn3270_port, timeout=20)

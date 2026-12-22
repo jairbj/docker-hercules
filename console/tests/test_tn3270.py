@@ -8,11 +8,61 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tn3270 import Screen, decode_address, encode_address, Tn3270Session
 
 
+def sba(addr: int) -> bytes:
+    return bytes([0x11]) + encode_address(addr)
+
+
 class AddressTests(unittest.TestCase):
     def test_roundtrip_12bit(self):
         for addr in (0, 1, 79, 80, 1919):
             b1, b2 = encode_address(addr)
             self.assertEqual(decode_address(b1, b2), addr)
+
+
+class ColorTests(unittest.TestCase):
+    def test_basic_attributes_use_3279_colors(self):
+        screen = Screen()
+        # protected normal 0xF0, unprotected intensified 0xD8, protected intensified 0xF8
+        payload = bytes([0xC2])
+        payload += sba(0) + bytes([0x1D, 0xF0, 0xC8])
+        payload += sba(10) + bytes([0x1D, 0xD8, 0xD9])
+        payload += sba(20) + bytes([0x1D, 0xF8, 0xE6])
+        screen.apply_write(payload, erase=True)
+        cells = screen.snapshot()["cells"][0]
+        self.assertEqual((cells[1]["ch"], cells[1]["color"]), ("H", "blue"))
+        self.assertEqual((cells[11]["ch"], cells[11]["color"]), ("R", "red"))
+        self.assertEqual((cells[21]["ch"], cells[21]["color"]), ("W", "white"))
+
+    def test_sa_and_sfe_override_field_color(self):
+        screen = Screen()
+        payload = bytes([
+            0xC2,
+            0x11, 0x40, 0x40,
+            0x1D, 0x40,          # unprotected field
+            0x28, 0x42, 0xF6,    # SA yellow
+            0x28, 0x41, 0xF4,    # SA underscore
+            0xE8,                # Y
+            0x29, 0x02, 0xC0, 0xF0, 0x42, 0xF3,  # SFE protected + pink
+            0xD7,                # P
+        ])
+        screen.apply_write(payload, erase=True)
+        cells = screen.snapshot()["cells"][0]
+        self.assertEqual(cells[1]["ch"], "Y")
+        self.assertEqual(cells[1]["color"], "yellow")
+        self.assertEqual(cells[1]["highlight"], "underscore")
+        self.assertEqual(cells[3]["ch"], "P")
+        self.assertEqual(cells[3]["color"], "pink")
+
+    def test_snapshot_stays_cheap(self):
+        screen = Screen()
+        payload = bytearray([0xC2, 0x11, 0x40, 0x40, 0x1D, 0xF0])
+        payload.extend(b"\xC8" * 79)
+        screen.apply_write(bytes(payload), erase=True)
+        started = __import__("time").perf_counter()
+        for _ in range(30):
+            screen.snapshot()
+        elapsed = __import__("time").perf_counter() - started
+        self.assertLess(elapsed, 0.5)
 
 
 class ScreenTests(unittest.TestCase):

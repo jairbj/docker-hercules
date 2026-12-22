@@ -53,6 +53,59 @@ ATTR_DISPLAY_MASK = 0x0C
 ATTR_NONDISPLAY = 0x0C
 ATTR_INTENSIFIED = 0x08
 
+# Extended attribute types (SA / SFE).
+XA_3270 = 0xC0
+XA_HIGHLIGHTING = 0x41
+XA_FOREGROUND = 0x42
+
+# 3279 color bytes are 0xF0 + the host color index. 0x00 and 0xF0 mean
+# "use the field default", which is how a real 3270 paints basic attributes:
+# unprotected green, unprotected intensified red, protected blue,
+# protected intensified white.
+COLOR_BY_CODE = {
+    0xF1: "blue",
+    0xF2: "red",
+    0xF3: "pink",
+    0xF4: "green",
+    0xF5: "turquoise",
+    0xF6: "yellow",
+    0xF7: "white",
+    0xF8: "black",
+    0xF9: "blue",
+    0xFA: "orange",
+    0xFB: "purple",
+    0xFC: "green",
+    0xFD: "turquoise",
+    0xFE: "white",
+    0xFF: "white",
+}
+HIGHLIGHT_BY_CODE = {
+    0xF1: "blink",
+    0xF2: "reverse",
+    0xF4: "underscore",
+    0xF8: "intense",
+}
+
+
+def default_color(attr: int) -> str:
+    if (attr & ATTR_DISPLAY_MASK) == ATTR_NONDISPLAY:
+        return "green"
+    protected = bool(attr & ATTR_PROTECTED)
+    intense = (attr & ATTR_DISPLAY_MASK) == ATTR_INTENSIFIED
+    if protected and intense:
+        return "white"
+    if protected:
+        return "blue"
+    if intense:
+        return "red"
+    return "green"
+
+
+def color_name(code: int, attr: int) -> str:
+    if code in COLOR_BY_CODE:
+        return COLOR_BY_CODE[code]
+    return default_color(attr)
+
 AID_NONE = 0x60
 AID_ENTER = 0x7D
 AID_CLEAR = 0x6D
@@ -113,19 +166,28 @@ class Screen:
         self.cols = cols
         self.encoding = encoding
         self.size = rows * cols
-        self.buffer = bytearray(self.size)  # 0 = empty/null
-        self.fields = [0] * self.size  # field attribute at start, else 0
-        self.is_field = [False] * self.size
-        self.cursor = 0
+        self.sa_color = 0
+        self.sa_hl = 0
         self.keyboard_locked = False
         self.alarm = False
         self.generation = 0
+        self._alloc()
+
+    def _alloc(self) -> None:
+        self.size = self.rows * self.cols
+        self.buffer = bytearray(self.size)  # 0 = empty/null
+        self.fields = [0] * self.size  # field attribute at start, else 0
+        self.is_field = [False] * self.size
+        self.field_color = bytearray(self.size)
+        self.field_hl = bytearray(self.size)
+        self.char_color = bytearray(self.size)
+        self.char_hl = bytearray(self.size)
+        self.cursor = 0
 
     def clear(self) -> None:
-        self.buffer = bytearray(self.size)
-        self.fields = [0] * self.size
-        self.is_field = [False] * self.size
-        self.cursor = 0
+        self._alloc()
+        self.sa_color = 0
+        self.sa_hl = 0
         self.generation += 1
 
     def _inc(self, addr: int) -> int:
@@ -194,28 +256,32 @@ class Screen:
                 self.cursor = addr
                 i += 1
             elif b == ORDER_SF and i + 1 < n:
-                attr = data[i + 1]
-                self.is_field[addr] = True
-                self.fields[addr] = attr
-                self.buffer[addr] = 0
+                self._start_field(addr, data[i + 1], 0, 0)
                 addr = self._inc(addr)
                 i += 2
             elif b == ORDER_SFE and i + 1 < n:
                 count = data[i + 1]
                 i += 2
-                attr = 0
+                attr = color = hl = 0
                 for _ in range(count):
                     if i + 1 >= n:
                         break
                     atype, aval = data[i], data[i + 1]
-                    if atype == 0xC0:
-                        attr = aval
                     i += 2
-                self.is_field[addr] = True
-                self.fields[addr] = attr
-                self.buffer[addr] = 0
+                    if atype == XA_3270:
+                        attr = aval
+                    elif atype == XA_HIGHLIGHTING:
+                        hl = aval
+                    elif atype == XA_FOREGROUND:
+                        color = aval
+                self._start_field(addr, attr, color, hl)
                 addr = self._inc(addr)
             elif b == ORDER_SA and i + 2 < n:
+                atype, aval = data[i + 1], data[i + 2]
+                if atype == XA_HIGHLIGHTING:
+                    self.sa_hl = aval
+                elif atype == XA_FOREGROUND:
+                    self.sa_color = aval
                 i += 3
             elif b == ORDER_MF and i + 1 < n:
                 count = data[i + 1]
@@ -226,7 +292,7 @@ class Screen:
                 i += 4
                 while True:
                     if not self.is_field[addr]:
-                        self.buffer[addr] = ch
+                        self._put_char(addr, ch)
                     if addr == stop:
                         break
                     addr = self._inc(addr)
@@ -238,7 +304,7 @@ class Screen:
                 i += 3
                 while addr != stop:
                     if not self.is_field[addr] and not self.is_protected(addr):
-                        self.buffer[addr] = 0
+                        self._put_char(addr, 0)
                     addr = self._inc(addr)
             elif b == ORDER_PT:
                 # advance to next unprotected field
@@ -251,21 +317,39 @@ class Screen:
                 i += 1
             elif b == ORDER_GE and i + 1 < n:
                 if not self.is_field[addr]:
-                    self.buffer[addr] = data[i + 1]
+                    self._put_char(addr, data[i + 1])
                 addr = self._inc(addr)
                 i += 2
             elif b < 0x40 and b not in (0x00,):
                 # unknown order; skip
                 i += 1
             else:
-                if self.is_field[addr]:
-                    # data overwrote a field attribute; treat as character
-                    self.is_field[addr] = False
-                    self.fields[addr] = 0
-                self.buffer[addr] = b
+                self._put_char(addr, b)
                 addr = self._inc(addr)
                 i += 1
         self.cursor = addr if self.cursor >= self.size else self.cursor
+
+    def _start_field(self, addr: int, attr: int, color: int, hl: int) -> None:
+        self.is_field[addr] = True
+        self.fields[addr] = attr
+        self.field_color[addr] = color
+        self.field_hl[addr] = hl
+        self.buffer[addr] = 0
+        self.char_color[addr] = 0
+        self.char_hl[addr] = 0
+        # A field boundary resets the character attributes that follow it.
+        self.sa_color = 0
+        self.sa_hl = 0
+
+    def _put_char(self, addr: int, ch: int) -> None:
+        if self.is_field[addr]:
+            self.is_field[addr] = False
+            self.fields[addr] = 0
+            self.field_color[addr] = 0
+            self.field_hl[addr] = 0
+        self.buffer[addr] = ch
+        self.char_color[addr] = self.sa_color
+        self.char_hl[addr] = self.sa_hl
 
     def type_text(self, text: str) -> None:
         raw = ebcdic_encode(text, self.encoding)
@@ -280,7 +364,7 @@ class Screen:
             self.cursor = self._inc(self.cursor)
             if self.cursor == start:
                 return
-        self.buffer[self.cursor] = ch
+        self._put_char(self.cursor, ch)
         field = self.field_start(self.cursor)
         if field is not None:
             self.fields[field] |= ATTR_MDT
@@ -332,46 +416,77 @@ class Screen:
     def snapshot(self) -> dict:
         lines = []
         cells = []
+        attr = 0
+        field_color = 0
+        field_hl = 0
+        have_field = False
         for r in range(self.rows):
-            chars = []
+            raw = bytearray(self.cols)
             row_cells = []
             for c in range(self.cols):
                 addr = r * self.cols + c
                 if self.is_field[addr]:
-                    ch = " "
-                    protected = True
-                    intensified = False
-                    hidden = False
-                else:
-                    raw = self.buffer[addr]
-                    attr = self.field_attr(addr)
-                    hidden = (attr & ATTR_DISPLAY_MASK) == ATTR_NONDISPLAY
-                    intensified = (attr & ATTR_DISPLAY_MASK) == ATTR_INTENSIFIED
-                    protected = bool(attr & ATTR_PROTECTED) or self.field_start(addr) is None
-                    if raw == 0 or hidden:
-                        ch = " "
-                    else:
-                        ch = ebcdic_decode(bytes([raw]), self.encoding)
-                        if not ch or ch == "\x00":
-                            ch = " "
-                    ch = ch[0]
-                chars.append(ch)
-                row_cells.append({
-                    "ch": ch,
-                    "protected": protected,
-                    "intensified": intensified,
-                    "hidden": hidden,
-                })
-            lines.append("".join(chars).rstrip())
+                    have_field = True
+                    attr = self.fields[addr]
+                    field_color = self.field_color[addr]
+                    field_hl = self.field_hl[addr]
+                    raw[c] = 0x40
+                    row_cells.append(self._cell(" ", True, False, False, "blue", ""))
+                    continue
+                hidden = have_field and (attr & ATTR_DISPLAY_MASK) == ATTR_NONDISPLAY
+                intensified = have_field and (attr & ATTR_DISPLAY_MASK) == ATTR_INTENSIFIED
+                protected = bool(attr & ATTR_PROTECTED) if have_field else False
+                value = 0 if hidden else self.buffer[addr]
+                raw[c] = value or 0x40
+                color_code = self.char_color[addr] or field_color
+                hl_code = self.char_hl[addr] or field_hl
+                if hl_code == 0xF8:
+                    intensified = True
+                highlight = HIGHLIGHT_BY_CODE.get(hl_code, "")
+                if highlight == "intense":
+                    highlight = ""
+                row_cells.append(self._cell(
+                    " ",
+                    protected,
+                    intensified,
+                    hidden,
+                    color_name(color_code, attr if have_field else 0),
+                    highlight,
+                ))
+            text = self._decode_row(raw)
+            for c, cell in enumerate(row_cells):
+                ch = text[c] if c < len(text) and text[c] not in ("\x00", "") else " "
+                cell["ch"] = ch
+            lines.append(text.rstrip())
             cells.append(row_cells)
+        cols = self.cols or 1
         return {
             "rows": self.rows,
             "cols": self.cols,
-            "cursor": {"row": self.cursor // self.cols, "col": self.cursor % self.cols, "address": self.cursor},
+            "cursor": {"row": self.cursor // cols, "col": self.cursor % cols, "address": self.cursor},
             "keyboard_locked": self.keyboard_locked,
             "text": lines,
             "cells": cells,
             "generation": self.generation,
+        }
+
+    def _decode_row(self, raw: bytearray) -> str:
+        if not raw:
+            return ""
+        text = ebcdic_decode(bytes(raw), self.encoding).replace("\x00", " ")
+        if len(text) < len(raw):
+            text = text.ljust(len(raw))
+        return text[: len(raw)]
+
+    @staticmethod
+    def _cell(ch: str, protected: bool, intensified: bool, hidden: bool, color: str, highlight: str) -> dict:
+        return {
+            "ch": ch,
+            "protected": protected,
+            "intensified": intensified,
+            "hidden": hidden,
+            "color": color,
+            "highlight": highlight,
         }
 
 
@@ -418,10 +533,10 @@ class Tn3270Session:
         if self._thread:
             self._thread.join(timeout=2)
 
-    def status(self) -> dict:
+    def status(self, generation: int | None = None) -> dict:
         with self._lock:
-            snap = self.screen.snapshot()
-            return {
+            gen = self.screen.generation
+            payload = {
                 "connected": self.connected,
                 "negotiated": self.negotiated,
                 "host": self.host,
@@ -431,8 +546,18 @@ class Tn3270Session:
                 "connect_count": self.connect_count,
                 "last_error": self.last_error,
                 "persistent": True,
-                "screen": snap,
+                "unchanged": False,
             }
+            if generation is not None and generation == gen:
+                payload["unchanged"] = True
+                payload["screen"] = {
+                    "generation": gen,
+                    "rows": self.screen.rows,
+                    "cols": self.screen.cols,
+                }
+                return payload
+            payload["screen"] = self.screen.snapshot()
+            return payload
 
     def send_command(self, text: str, enter: bool = True) -> dict:
         with self._lock:
@@ -693,14 +818,13 @@ class Tn3270Session:
             i += length
 
     def _send_query_reply(self) -> None:
-        # Query Reply (Summary) listing a few supported replies.
-        summary = bytes([
-            0x00, 0x00,  # length filled below
-            0x81,        # Query Reply
-            0x80,        # Summary
-            0x80, 0x81, 0x84, 0x85, 0x86, 0x87, 0x88, 0x95, 0xA6,
-        ])
-        summary = bytes([0x00, len(summary)]) + summary[2:]
+        # Advertise only the replies we actually send. Color and highlighting
+        # are what make z/OS paint a 3279 instead of a monochrome fallback.
+        def sf(body: bytes) -> bytes:
+            length = len(body) + 2
+            return bytes([(length >> 8) & 0xFF, length & 0xFF]) + body
+
+        summary = sf(bytes([0x81, 0x80, 0x80, 0x81, 0x86, 0x87, 0x88, 0xA6]))
         usable = bytes([
             0x00, 0x17,
             0x81, 0x81,  # Usable Area
@@ -712,5 +836,28 @@ class Tn3270Session:
             0x00, 0x50, 0x00, 0x18,
             0x00, 0x00, 0x00, 0x00,
         ])
-        payload = summary + usable
-        self._send_record(bytes([0x88]) + payload)
+        # 16 colors, default green, matching a 3279 query reply.
+        color_pairs = bytes([0x00, 0xF4])
+        for code in range(0xF1, 0x100):
+            color_pairs += bytes([code, code])
+        color = sf(bytes([0x81, 0x86, 0x00, 16]) + color_pairs)
+        highlight = sf(bytes([
+            0x81, 0x87,
+            5,
+            0x00, 0xF0,  # default -> normal
+            0xF1, 0xF1,  # blink
+            0xF2, 0xF2,  # reverse
+            0xF4, 0xF4,  # underscore
+            0xF8, 0xF8,  # intensify
+        ]))
+        reply_modes = sf(bytes([0x81, 0x88, 0x00, 0x01, 0x02]))
+        implicit = sf(bytes([
+            0x81, 0xA6,
+            0x00, 0x00,
+            0x0B, 0x01, 0x00,
+            0x00, 0x50,  # 80
+            0x00, 0x18,  # 24
+            0x00, 0x50,
+            0x00, 0x18,
+        ]))
+        self._send_record(bytes([0x88]) + summary + usable + color + highlight + reply_modes + implicit)
