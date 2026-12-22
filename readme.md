@@ -10,13 +10,23 @@ Images are published to GitHub Container Registry as `ghcr.io/<owner>/docker-her
 
 ## Tags
 
+Two image families share the Hercules version and this repo's extra minor:
+
 | Tag | What it is | How it's built |
 |-----|------------|----------------|
-| `latest` | The newest Hercules release build from this repo | Same image as the newest `x.y.z.n` tag |
-| `4.9.1.0`, `4.9.1.1`, ... | A specific Hercules release plus this repo's rebuild counter | Automatically, by [release.yml](.github/workflows/release.yml) |
-| `develop` | HEAD of the upstream `develop` branch | On demand, by [develop.yml](.github/workflows/develop.yml) |
+| `latest` | The newest ready-to-run image, with the web console | Same image as the newest `x.y.z.n` console tag |
+| `4.9.1.0`, `4.9.1.1`, ... | Ready-to-run image: Hercules plus the web console | [Dockerfile.runtime](Dockerfile.runtime) FROM the highest `x.y.z.n-base` of that Hercules version |
+| `4.9.1.0-base`, `4.9.1.1-base`, ... | Hercules only: compiled binary, runtime user, `python3`, and `setcap` | Full compile by [Dockerfile](Dockerfile) |
+| `develop` | HEAD of the upstream `develop` branch, with the web console | On demand, by [develop.yml](.github/workflows/develop.yml), FROM `develop-base` |
+| `develop-base` | HEAD of the upstream `develop` branch, Hercules only | Full compile by [develop.yml](.github/workflows/develop.yml) |
 
-The extra minor is this repo's rebuild counter for that Hercules version. The first publish of Hercules 4.9.1 is `4.9.1.0`. The next rebuild of 4.9.1 is `4.9.1.1`. A console-only rebuild uses the same counter. CI reads the tags already on GHCR for that version and increments from the highest extra minor, starting at `0` when none exist.
+The extra minor is this repo's counter. The base minor and the console minor are independent:
+
+- Console tags keep the existing sequence `x.y.z.n`. CI reads the console tags already on GHCR for that Hercules version and increments from the highest extra minor, starting at `0` when none exist. Every publish of the ready-to-run image takes the next console minor, including console-only rebuilds.
+- Base tags use `x.y.z.n-base`. The first compile of that Hercules version in this scheme is `x.y.z.0-base`. Each later full compile increments only the base minor.
+- A console image is always built FROM the highest existing `x.y.z.n-base` for that Hercules version. A console-only change does not create a new base tag and does not recompile Hercules.
+
+`4.9.1.0`, `4.9.1.1`, and `4.9.1.2` stay on GHCR. The first publish after this scheme lands compiles Hercules 4.9.1, pushes `4.9.1.0-base`, then pushes `4.9.1.3` FROM that base and moves `latest` to `4.9.1.3`.
 
 ## Automation
 
@@ -24,12 +34,12 @@ The extra minor is this repo's rebuild counter for that Hercules version. The fi
 
 - Runs daily, on every push to `main`, and manually from the Actions tab.
 - Lists the `Release_*` tags in the upstream repo, takes the newest by version sort, and builds it with `--build-arg HERCULES_REF=Release_x.y.z`.
-- Pushes `ghcr.io/<owner>/docker-hercules:x.y.z.n` and `ghcr.io/<owner>/docker-hercules:latest`.
-- The daily run skips the build if any `x.y.z.n` tag for that Hercules version is already on GHCR, so a new upstream release is picked up within a day.
-- To rebuild an existing Hercules version (for example, after a base image update), run it manually with **force** checked. A push to `main` always publishes and increments the extra minor.
-- A full compile runs when `Dockerfile` changes, when the newest Hercules `Release_*` has no `x.y.z.n` tag yet, or when a manual run has **force** checked. CPU flags live in `Dockerfile`, so a CPU-flag change is a full compile.
-- Any other push to `main` is an incidental build: CI starts from the current `x.y.z.<highest>` image and replaces the console, entrypoint, and `hercules.cnf` with [Dockerfile.runtime](Dockerfile.runtime). Hercules is not recompiled. The new image is tagged with the next extra minor and `latest`.
-- Pull requests run the console tests, then build `linux/amd64` only and don't push. A pull request that does not change `Dockerfile` uses the runtime overlay.
+- A full compile pushes `ghcr.io/<owner>/docker-hercules:x.y.z.n-base`. Every publish then builds the console image FROM the highest `x.y.z.n-base` and pushes `ghcr.io/<owner>/docker-hercules:x.y.z.n` and `:latest`.
+- The daily run skips the build if that Hercules version already has both a console tag and a `*-base` tag, so a new upstream release is picked up within a day.
+- To rebuild an existing Hercules version (for example, after a Debian base image update), run it manually with **force** checked. A push to `main` always publishes and increments the console minor.
+- A full compile runs when `Dockerfile` changes, when the newest Hercules `Release_*` has no `x.y.z.n-base` tag yet, or when a manual run has **force** checked. CPU flags live in `Dockerfile`, so a CPU-flag change is a full compile.
+- Any other push to `main` is an incidental build: CI starts from the highest `x.y.z.n-base` and adds the console, entrypoint, and `hercules.cnf` with [Dockerfile.runtime](Dockerfile.runtime). Hercules is not recompiled. The new image is tagged with the next console minor and `latest`.
+- Pull requests run the console tests, then build `linux/amd64` only and don't push. A pull request that does not change `Dockerfile` uses the console overlay FROM the highest published `*-base`. A pull request that needs a full compile builds the base locally, then builds the console image FROM that local base.
 
 ### Develop ([develop.yml](.github/workflows/develop.yml))
 
@@ -39,21 +49,21 @@ Run it manually from **Actions → Hercules Develop Build → Run workflow**, or
 gh workflow run develop.yml
 ```
 
-It builds the current `develop` branch and pushes `ghcr.io/<owner>/docker-hercules:develop`.
+It compiles the current `develop` branch, pushes `ghcr.io/<owner>/docker-hercules:develop-base`, then builds the console image FROM that base and pushes `ghcr.io/<owner>/docker-hercules:develop`.
 
-To refresh only the console on an existing `:develop` image:
+To refresh only the console on an existing `:develop-base` image:
 
 ```sh
 gh workflow run develop.yml -f runtime_only=true
 ```
 
-If `:develop` is missing, that run falls back to a full compile.
+If `:develop-base` is missing, that run falls back to a full compile.
 
 Both workflows publish with the workflow `GITHUB_TOKEN` (`packages: write`). No Docker Hub credentials are used.
 
 ## Web consoles
 
-The image serves a two-tab web console on port **8080**:
+The ready-to-run image serves a two-tab web console on port **8080**:
 
 1. **Hercules console** — live operator console of the Hercules process (`herclin`), which stays the container's main workload.
 2. **3270 console** — TN3270 session to device **001F** on **CNSLPORT 3270**. That device is the local 3270 already defined in `hercules.cnf`. After IPL it is the guest console.
@@ -78,6 +88,8 @@ Open [http://localhost:8080](http://localhost:8080). Mount DASD and other files 
 Environment overrides: `CONSOLE_PORT` (default 8080), `TN3270_PORT` (default 3270), `TN3270_DEVICE` (default 001F), `HERCULES_CNF`, `HERCULES_LOG`, `HERCULES_COMMAND_PROXY`.
 
 `HERCULES_LOG` tails that log file. `HERCULES_COMMAND_PROXY` forwards Hercules commands to an already running console, for example `http://127.0.0.1:8080`.
+
+A `*-base` image can start Hercules without the web console, for example `docker run --rm IMAGE hercules --version` or `docker run --rm -it --cap-add=sys_nice IMAGE herclin -f /path/to/hercules.cnf`.
 
 ### HTTP API
 
@@ -112,17 +124,28 @@ curl -s -X POST http://localhost:8080/api/3270/command \
 ## Building locally
 
 ```sh
-# a specific release
-docker build --build-arg HERCULES_REF=Release_4.9.1 -t ghcr.io/jairbj/docker-hercules:4.9.1.0 .
+# Hercules-only base for a specific release
+docker build --build-arg HERCULES_REF=Release_4.9.1 -t ghcr.io/jairbj/docker-hercules:4.9.1.0-base .
+
+# ready-to-run image with the web console, FROM that base
+docker build -f Dockerfile.runtime \
+  --build-arg BASE_IMAGE=ghcr.io/jairbj/docker-hercules:4.9.1.0-base \
+  -t ghcr.io/jairbj/docker-hercules:local .
 
 # develop branch
-docker build --build-arg HERCULES_BRANCH=develop -t ghcr.io/jairbj/docker-hercules:develop .
-
-# no args: upstream default branch HEAD
-docker build -t ghcr.io/jairbj/docker-hercules:local .
-
-# console, entrypoint, or hercules.cnf only: reuse a published image
+docker build --build-arg HERCULES_BRANCH=develop -t ghcr.io/jairbj/docker-hercules:develop-base .
 docker build -f Dockerfile.runtime \
-  --build-arg BASE_IMAGE=ghcr.io/jairbj/docker-hercules:latest \
+  --build-arg BASE_IMAGE=ghcr.io/jairbj/docker-hercules:develop-base \
+  -t ghcr.io/jairbj/docker-hercules:develop .
+
+# no args: upstream default branch HEAD, then the console overlay
+docker build -t ghcr.io/jairbj/docker-hercules:local-base .
+docker build -f Dockerfile.runtime \
+  --build-arg BASE_IMAGE=ghcr.io/jairbj/docker-hercules:local-base \
+  -t ghcr.io/jairbj/docker-hercules:local .
+
+# console, entrypoint, or hercules.cnf only: reuse the highest published base
+docker build -f Dockerfile.runtime \
+  --build-arg BASE_IMAGE=ghcr.io/jairbj/docker-hercules:4.9.1.0-base \
   -t ghcr.io/jairbj/docker-hercules:local .
 ```

@@ -1,6 +1,6 @@
-# Overlay a published image with this repo's console, entrypoint, and sample config.
-# Hercules is already compiled in BASE_IMAGE; this file does not rebuild it.
-ARG BASE_IMAGE=ghcr.io/jairbj/docker-hercules:latest
+# Ready-to-run image: web console, entrypoint, and sample config on a Hercules base.
+# BASE_IMAGE must be a *-base tag (or a local base build). This file does not compile Hercules.
+ARG BASE_IMAGE=ghcr.io/jairbj/docker-hercules:4.9.1.0-base
 FROM ${BASE_IMAGE}
 USER root
 COPY console /opt/hercules-console
@@ -8,4 +8,9 @@ COPY entrypoint.sh /usr/local/bin/hercules-entrypoint
 COPY hercules.cnf /etc/hercules/hercules.cnf
 RUN chmod 755 /usr/local/bin/hercules-entrypoint /opt/hercules-console/server.py \
     && chown -R hercules:hercules /opt/hercules-console /etc/hercules
+ENV CONSOLE_PORT=8080
+ENV TN3270_PORT=3270
+ENV TN3270_DEVICE=001F
+EXPOSE 3270 8080
 USER hercules
+ENTRYPOINT ["/usr/local/bin/hercules-entrypoint"]

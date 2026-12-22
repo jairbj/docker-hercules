@@ -1,13 +1,13 @@
 name: Hercules Release Build
 
-# Builds the newest SDL Hyperion "Release_*" tag and pushes it to GHCR as
-# ghcr.io/<owner>/docker-hercules:<hercules-version>.<repo-minor> and :latest.
-# The extra minor starts at 0 and increments from tags already on GHCR for
-# that Hercules version. A full compile runs when the Dockerfile changes, the
-# Hercules release changes, or no image for that version exists yet. A
-# console-only change overlays the published image and does not recompile
-# Hercules. Runs daily and skips if that Hercules version is already
-# published, unless force is set. A push to main always publishes.
+# Builds the newest SDL Hyperion "Release_*" tag.
+# A full compile publishes ghcr.io/<owner>/docker-hercules:<version>.<base-minor>-base
+# with Hercules only. Every publish then builds the web-console image FROM the
+# highest <version>.<n>-base and pushes <version>.<console-minor> plus :latest.
+# Console-only changes skip the compile. A full compile runs when Dockerfile
+# changes, the Hercules release changes, no *-base tag exists yet, or force is set.
+# Runs daily and skips if that Hercules version already has both a base tag and
+# a console tag, unless force is set. A push to main always publishes.
 
 on:
   schedule:
@@ -71,13 +71,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Choose next GHCR tag
+      - name: Choose next GHCR tags
         id: tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="${{ steps.ver.outputs.version }}"
           repo="${{ steps.image.outputs.repo }}"
+          version_re="${version//./\\.}"
 
           # Read tags already published on GHCR. A missing package or an
           # unauthenticated PR listing is treated as "no tags yet".
@@ -96,52 +97,74 @@ jobs:
             fi
           fi
 
-          max=-1
+          console_max=-1
+          base_max=-1
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
-            if [[ "$tag" =~ ^${version}\.([0-9]+)$ ]]; then
+            if [[ "$tag" =~ ^${version_re}\.([0-9]+)$ ]]; then
               n="${BASH_REMATCH[1]}"
-              if [ "$n" -gt "$max" ]; then
-                max="$n"
+              if [ "$n" -gt "$console_max" ]; then
+                console_max="$n"
+              fi
+            elif [[ "$tag" =~ ^${version_re}\.([0-9]+)-base$ ]]; then
+              n="${BASH_REMATCH[1]}"
+              if [ "$n" -gt "$base_max" ]; then
+                base_max="$n"
               fi
             fi
           done <<< "$tags"
 
-          next=$((max + 1))
-          echo "minor=$next" >> "$GITHUB_OUTPUT"
-          echo "publish_tag=${version}.${next}" >> "$GITHUB_OUTPUT"
-          echo "existing_max=$max" >> "$GITHUB_OUTPUT"
-          echo "Next tag for Hercules ${version}: ${version}.${next} (highest existing extra minor: ${max})"
+          next_console=$((console_max + 1))
+          next_base=$((base_max + 1))
+          echo "console_minor=$next_console" >> "$GITHUB_OUTPUT"
+          echo "base_minor=$next_base" >> "$GITHUB_OUTPUT"
+          echo "publish_tag=${version}.${next_console}" >> "$GITHUB_OUTPUT"
+          echo "publish_base_tag=${version}.${next_base}-base" >> "$GITHUB_OUTPUT"
+          echo "existing_console_max=$console_max" >> "$GITHUB_OUTPUT"
+          echo "existing_base_max=$base_max" >> "$GITHUB_OUTPUT"
+          if [ "$base_max" -ge 0 ]; then
+            echo "highest_base_tag=${version}.${base_max}-base" >> "$GITHUB_OUTPUT"
+          else
+            echo "highest_base_tag=" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Next console tag for Hercules ${version}: ${version}.${next_console} (highest existing console minor: ${console_max})"
+          echo "Next base tag for Hercules ${version}: ${version}.${next_base}-base (highest existing base minor: ${base_max})"
 
       - name: Check whether this version is already published
         id: check
         run: |
           event="${{ github.event_name }}"
           force="${{ inputs.force }}"
-          existing_max="${{ steps.tag.outputs.existing_max }}"
+          existing_console_max="${{ steps.tag.outputs.existing_console_max }}"
+          existing_base_max="${{ steps.tag.outputs.existing_base_max }}"
           # Scheduled runs (and unforced manual runs) skip a Hercules version
-          # that already has a GHCR tag. Pushes to main and PRs always build.
-          if [ "$existing_max" -ge 0 ] && { [ "$event" = "schedule" ] || { [ "$event" = "workflow_dispatch" ] && [ "$force" != "true" ]; }; }; then
+          # that already has both a console tag and a *-base tag. Pushes to
+          # main and PRs always build. A missing base still publishes, so the
+          # first run after this scheme lands creates <version>.0-base.
+          if [ "$existing_console_max" -ge 0 ] && [ "$existing_base_max" -ge 0 ] && { [ "$event" = "schedule" ] || { [ "$event" = "workflow_dispatch" ] && [ "$force" != "true" ]; }; }; then
             echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "${{ steps.image.outputs.image }}:${{ steps.ver.outputs.version }}.* already exists, skipping"
+            echo "${{ steps.image.outputs.image }}:${{ steps.ver.outputs.version }}.* already has console and base tags, skipping"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Choose full compile or runtime overlay
+      - name: Choose full compile or console overlay
         id: mode
         if: steps.check.outputs.build == 'true'
         run: |
           event="${{ github.event_name }}"
           force="${{ inputs.force }}"
-          existing_max="${{ steps.tag.outputs.existing_max }}"
+          existing_base_max="${{ steps.tag.outputs.existing_base_max }}"
           image="${{ steps.image.outputs.image }}"
           version="${{ steps.ver.outputs.version }}"
+          highest_base_tag="${{ steps.tag.outputs.highest_base_tag }}"
+          publish_base_tag="${{ steps.tag.outputs.publish_base_tag }}"
           mode=full
           reason="full compile of Hercules ${version}"
+          overlay_base=""
 
-          if [ "$existing_max" -lt 0 ]; then
-            reason="no published ${version} image yet"
+          if [ "$existing_base_max" -lt 0 ]; then
+            reason="no published ${version}.n-base image yet"
           elif [ "$event" = "workflow_dispatch" ] && [ "$force" = "true" ]; then
             reason="manual force rebuild"
           else
@@ -160,7 +183,8 @@ jobs:
                 reason="Dockerfile changed"
               else
                 mode=overlay
-                reason="runtime overlay from ${image}:${version}.${existing_max}"
+                overlay_base="${image}:${highest_base_tag}"
+                reason="console overlay from ${overlay_base}"
               fi
             else
               reason="compare base ${base} is unavailable; full compile"
@@ -168,7 +192,15 @@ jobs:
           fi
 
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "base_image=${image}:${version}.${existing_max}" >> "$GITHUB_OUTPUT"
+          if [ "$mode" = "full" ]; then
+            if [ "$event" = "pull_request" ]; then
+              echo "base_image=docker-hercules-base:pr" >> "$GITHUB_OUTPUT"
+            else
+              echo "base_image=${image}:${publish_base_tag}" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "base_image=${overlay_base}" >> "$GITHUB_OUTPUT"
+          fi
           echo "Build mode: $mode ($reason)"
 
       - name: Set up QEMU
@@ -178,30 +210,34 @@ jobs:
       - name: Set up Docker Buildx
         if: steps.check.outputs.build == 'true'
         uses: docker/setup-buildx-action@v3
+        with:
+          # PRs load the amd64 smoke image into the local daemon so the
+          # console image can be built FROM that base without pushing.
+          driver: ${{ github.event_name == 'pull_request' && 'docker' || 'docker-container' }}
 
-      - name: Build and push full image
+      - name: Build and push Hercules base
         if: steps.check.outputs.build == 'true' && steps.mode.outputs.mode == 'full'
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile
-          # PRs only build amd64 as a smoke test and don't push
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64,linux/s390x,linux/riscv64' }}
           push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
           build-args: |
             HERCULES_REF=${{ steps.ver.outputs.ref }}
           tags: |
-            ${{ steps.image.outputs.image }}:${{ steps.tag.outputs.publish_tag }}
-            ${{ steps.image.outputs.image }}:latest
+            ${{ github.event_name == 'pull_request' && 'docker-hercules-base:pr' || format('{0}:{1}', steps.image.outputs.image, steps.tag.outputs.publish_base_tag) }}
 
-      - name: Build and push runtime overlay
-        if: steps.check.outputs.build == 'true' && steps.mode.outputs.mode == 'overlay'
+      - name: Build and push console image
+        if: steps.check.outputs.build == 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile.runtime
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64,linux/s390x,linux/riscv64' }}
           push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
           build-args: |
             BASE_IMAGE=${{ steps.mode.outputs.base_image }}
           tags: |
