@@ -3,8 +3,11 @@ name: Hercules Release Build
 # Builds the newest SDL Hyperion "Release_*" tag and pushes it to GHCR as
 # ghcr.io/<owner>/docker-hercules:<hercules-version>.<repo-minor> and :latest.
 # The extra minor starts at 0 and increments from tags already on GHCR for
-# that Hercules version. Runs daily and skips if that Hercules version is
-# already published, unless force is set. A push to main always rebuilds.
+# that Hercules version. A full compile runs when the Dockerfile changes, the
+# Hercules release changes, or no image for that version exists yet. A
+# console-only change overlays the published image and does not recompile
+# Hercules. Runs daily and skips if that Hercules version is already
+# published, unless force is set. A push to main always publishes.
 
 on:
   schedule:
@@ -34,6 +37,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run console tests
+        run: python3 -m unittest discover -s console/tests -v
 
       - name: Set GHCR image name
         id: image
@@ -120,6 +128,49 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Choose full compile or runtime overlay
+        id: mode
+        if: steps.check.outputs.build == 'true'
+        run: |
+          event="${{ github.event_name }}"
+          force="${{ inputs.force }}"
+          existing_max="${{ steps.tag.outputs.existing_max }}"
+          image="${{ steps.image.outputs.image }}"
+          version="${{ steps.ver.outputs.version }}"
+          mode=full
+          reason="full compile of Hercules ${version}"
+
+          if [ "$existing_max" -lt 0 ]; then
+            reason="no published ${version} image yet"
+          elif [ "$event" = "workflow_dispatch" ] && [ "$force" = "true" ]; then
+            reason="manual force rebuild"
+          else
+            base=""
+            if [ "$event" = "pull_request" ]; then
+              base="${{ github.event.pull_request.base.sha }}"
+            elif [ "$event" = "push" ]; then
+              base="${{ github.event.before }}"
+            fi
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              reason="no compare base; full compile"
+            elif git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              echo "Changed files since ${base}:"
+              git diff --name-only "$base" HEAD
+              if git diff --name-only "$base" HEAD | grep -qx 'Dockerfile'; then
+                reason="Dockerfile changed"
+              else
+                mode=overlay
+                reason="runtime overlay from ${image}:${version}.${existing_max}"
+              fi
+            else
+              reason="compare base ${base} is unavailable; full compile"
+            fi
+          fi
+
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "base_image=${image}:${version}.${existing_max}" >> "$GITHUB_OUTPUT"
+          echo "Build mode: $mode ($reason)"
+
       - name: Set up QEMU
         if: steps.check.outputs.build == 'true'
         uses: docker/setup-qemu-action@v3
@@ -128,16 +179,31 @@ jobs:
         if: steps.check.outputs.build == 'true'
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push
-        if: steps.check.outputs.build == 'true'
+      - name: Build and push full image
+        if: steps.check.outputs.build == 'true' && steps.mode.outputs.mode == 'full'
         uses: docker/build-push-action@v5
         with:
           context: .
+          file: Dockerfile
           # PRs only build amd64 as a smoke test and don't push
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64,linux/s390x,linux/riscv64' }}
           push: ${{ github.event_name != 'pull_request' }}
           build-args: |
             HERCULES_REF=${{ steps.ver.outputs.ref }}
+          tags: |
+            ${{ steps.image.outputs.image }}:${{ steps.tag.outputs.publish_tag }}
+            ${{ steps.image.outputs.image }}:latest
+
+      - name: Build and push runtime overlay
+        if: steps.check.outputs.build == 'true' && steps.mode.outputs.mode == 'overlay'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.runtime
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64,linux/s390x,linux/riscv64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: |
+            BASE_IMAGE=${{ steps.mode.outputs.base_image }}
           tags: |
             ${{ steps.image.outputs.image }}:${{ steps.tag.outputs.publish_tag }}
             ${{ steps.image.outputs.image }}:latest
