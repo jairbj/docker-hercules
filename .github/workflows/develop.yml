@@ -1,15 +1,15 @@
 name: Hercules Develop Build
 
 # Manually triggered: builds the current HEAD of the SDL Hyperion "develop"
-# branch and pushes it to GHCR as ghcr.io/<owner>/docker-hercules:develop.
-# runtime_only overlays console files onto the current :develop image and
-# does not recompile Hercules.
+# branch. A full run publishes :develop-base with Hercules only, then builds
+# :develop FROM that base with the web console. runtime_only overlays console
+# files onto :develop-base and does not recompile Hercules.
 
 on:
   workflow_dispatch:
     inputs:
       runtime_only:
-        description: "Overlay console files onto :develop without recompiling Hercules"
+        description: "Overlay console files onto :develop-base without recompiling Hercules"
         type: boolean
         default: false
 
@@ -39,7 +39,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check whether :develop exists
+      - name: Check whether :develop-base exists
         id: develop
         if: inputs.runtime_only
         env:
@@ -55,20 +55,20 @@ jobs:
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
               -H "Authorization: Bearer ${token}" \
               -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
-              "https://ghcr.io/v2/${repo}/manifests/develop" || true)
+              "https://ghcr.io/v2/${repo}/manifests/develop-base" || true)
           fi
           if [ "$code" = "200" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "${{ steps.image.outputs.image }}:develop exists; overlaying runtime files"
+            echo "${{ steps.image.outputs.image }}:develop-base exists; overlaying runtime files"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "${{ steps.image.outputs.image }}:develop is missing (HTTP ${code}); compiling Hercules develop"
+            echo "${{ steps.image.outputs.image }}:develop-base is missing (HTTP ${code}); compiling Hercules develop"
           fi
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-      - name: Build and push full develop image
+      - name: Build and push develop base
         if: ${{ !inputs.runtime_only || steps.develop.outputs.exists != 'true' }}
         uses: docker/build-push-action@v5
         with:
@@ -79,9 +79,8 @@ jobs:
           no-cache: true
           build-args: |
             HERCULES_BRANCH=develop
-          tags: ${{ steps.image.outputs.image }}:develop
-      - name: Build and push develop runtime overlay
-        if: ${{ inputs.runtime_only && steps.develop.outputs.exists == 'true' }}
+          tags: ${{ steps.image.outputs.image }}:develop-base
+      - name: Build and push develop console image
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -89,5 +88,5 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/s390x,linux/riscv64
           push: true
           build-args: |
-            BASE_IMAGE=${{ steps.image.outputs.image }}:develop
+            BASE_IMAGE=${{ steps.image.outputs.image }}:develop-base
           tags: ${{ steps.image.outputs.image }}:develop
